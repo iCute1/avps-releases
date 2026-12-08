@@ -1,0 +1,82 @@
+# avps-releases/.github/workflows/publish.yml
+# Yayın isteği: `release-requests` dalına request.json push edilir:
+#   {"version": "0.8.9", "ref": "<ai-video-production-studio commit sha>"}
+# Bu iş kaynak depoyu RELEASES_TOKEN (yalnız okuma) ile çeker, Windows Setup'ı Linux'ta derler
+# ve aynı adla GitHub sürümü yayınlar (Setup + blockmap + latest.yml).
+# Açık depoda standart runner ücretsizdir. Hiçbir adım token yazdırmaz.
+name: publish
+on:
+  push:
+    branches: [release-requests]
+    paths: [request.json]
+permissions:
+  contents: write
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: req
+      - name: İsteği oku
+        id: req
+        run: |
+          V=$(jq -r .version req/request.json)
+          R=$(jq -r .ref req/request.json)
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "geçersiz sürüm: $V"; exit 1; }
+          [[ "$R" =~ ^[0-9a-f]{7,40}$ ]] || { echo "geçersiz ref: $R"; exit 1; }
+          if gh release view "v$V" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "v$V zaten var"; exit 1; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "ref=$R" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: iCute1/ai-video-production-studio
+          ref: ${{ steps.req.outputs.ref }}
+          token: ${{ secrets.RELEASES_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sürüm numarasını kontrol et
+        working-directory: src
+        run: |
+          PV=$(node -p "require('./package.json').version")
+          [ "$PV" = "${{ steps.req.outputs.version }}" ] || { echo "package.json $PV != istek ${{ steps.req.outputs.version }}"; exit 1; }
+      - name: Bağımlılıklar (Windows ffmpeg/compositor dahil)
+        working-directory: src
+        run: |
+          npm ci --no-audit --no-fund
+          RV=$(node -p "require('./node_modules/@remotion/renderer/package.json').version")
+          mkdir -p /tmp/compw && (cd /tmp/compw && npm pack "@remotion/compositor-win32-x64-msvc@$RV" -q && tar xzf *.tgz)
+          rm -rf node_modules/@remotion/compositor-win32-x64-msvc node_modules/@remotion/compositor-linux-*
+          cp -r /tmp/compw/package node_modules/@remotion/compositor-win32-x64-msvc
+          # Kaldırıcıyı wine yerine dosyadan okut (Linux'ta NSIS derlemesi)
+          sed -i 's/if ((0, macosVersion_1.isMacOsCatalina)()) {/if (true) {/' node_modules/app-builder-lib/out/targets/nsis/NsisTarget.js
+          grep -q 'if (true) {' node_modules/app-builder-lib/out/targets/nsis/NsisTarget.js
+      - name: Derle
+        working-directory: src
+        run: |
+          npx electron-vite build
+          npm run remotion:bundle
+          npx electron-builder --win --x64 --publish never
+          ls -la release/${{ steps.req.outputs.version }}
+      - name: Yayınla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${{ steps.req.outputs.version }}
+          D=src/release/$V
+          SHA=$(sha256sum "$D/AI-Video-Production-Studio-Setup-$V.exe" | cut -d' ' -f1)
+          printf 'AI Video Production Studio %s (Windows x64)\n\nKaynak commit: %s\nSetup SHA256: %s\nDerleme: avps-releases Actions (Linux, NSIS). Setup imzasızdır (SmartScreen uyarısı görülebilir).\n' \
+            "$V" "${{ steps.req.outputs.ref }}" "$SHA" > notes.md
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$V" --notes-file notes.md --latest \
+            "$D/AI-Video-Production-Studio-Setup-$V.exe" \
+            "$D/AI-Video-Production-Studio-Setup-$V.exe.blockmap" \
+            "$D/latest.yml"
