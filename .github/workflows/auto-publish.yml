@@ -1,0 +1,102 @@
+# avps-releases/.github/workflows/auto-publish.yml
+# Main'e giren her değişiklik otomatik sürüm olur (Boss, 2026-12-08: "Ayarlat").
+# 30 dakikada bir ai-video-production-studio main'ine bakar; son sürümün kaynak commit'inden farklıysa:
+#   sürüm = max(package.json, son yayın + 1 yama), tip kontrolü + birim testleri geçerse Windows Setup'ı derler
+#   ve yayınlar. Testler geçmezse yayın olmaz (kırık sürüm kullanıcıya gitmez).
+# Açık depoda standart runner ücretsiz. Elle tetikleme: Actions → auto-publish → Run workflow.
+name: auto-publish
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      sha: ${{ steps.c.outputs.sha }}
+      version: ${{ steps.c.outputs.version }}
+    steps:
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          SHA=$(GH_TOKEN="$SRC_TOKEN" gh api repos/iCute1/ai-video-production-studio/commits/main --jq .sha)
+          LAST_BODY=$(gh release view -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          LAST_TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || echo v0.0.0)
+          if printf '%s' "$LAST_BODY" | grep -q "$SHA"; then echo "Yeni değişiklik yok ($SHA)"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          PKG=$(GH_TOKEN="$SRC_TOKEN" gh api "repos/iCute1/ai-video-production-studio/contents/package.json?ref=$SHA" --jq .content | base64 -d | jq -r .version)
+          V=$(node -e '
+            const p=s=>s.replace(/^v/,"").split(".").map(Number);
+            const [a,b]=[p(process.argv[1]),p(process.argv[2])];
+            const gt=(x,y)=>x[0]-y[0]||x[1]-y[1]||x[2]-y[2];
+            console.log(gt(a,b)>0 ? a.join(".") : [b[0],b[1],b[2]+1].join("."));
+          ' "$PKG" "$LAST_TAG")
+          echo "main $SHA, package.json $PKG, son yayın $LAST_TAG → $V"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+  build-and-publish:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: iCute1/ai-video-production-studio
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.RELEASES_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bağımlılıklar
+        working-directory: src
+        run: npm ci --no-audit --no-fund
+      - name: Tip kontrolü ve birim testleri (geçmezse yayın yok)
+        working-directory: src
+        run: |
+          npm run typecheck
+          npm test
+      - name: Sürüm numarası (yalnız bu derlemede)
+        working-directory: src
+        run: npm version "${{ needs.check.outputs.version }}" --no-git-tag-version --allow-same-version
+      - name: Windows ffmpeg/compositor ve Linux NSIS ayarı
+        working-directory: src
+        run: |
+          RV=$(node -p "require('./node_modules/@remotion/renderer/package.json').version")
+          mkdir -p /tmp/compw && (cd /tmp/compw && npm pack "@remotion/compositor-win32-x64-msvc@$RV" -q && tar xzf *.tgz)
+          rm -rf node_modules/@remotion/compositor-win32-x64-msvc node_modules/@remotion/compositor-linux-*
+          cp -r /tmp/compw/package node_modules/@remotion/compositor-win32-x64-msvc
+          sed -i 's/if ((0, macosVersion_1.isMacOsCatalina)()) {/if (true) {/' node_modules/app-builder-lib/out/targets/nsis/NsisTarget.js
+          grep -q 'if (true) {' node_modules/app-builder-lib/out/targets/nsis/NsisTarget.js
+      - name: Derle
+        working-directory: src
+        run: |
+          npx electron-vite build
+          npm run remotion:bundle
+          npx electron-builder --win --x64 --publish never
+          ls -la "release/${{ needs.check.outputs.version }}"
+      - name: Yayınla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${{ needs.check.outputs.version }}
+          S=${{ needs.check.outputs.sha }}
+          D=src/release/$V
+          SHA256=$(sha256sum "$D/AI-Video-Production-Studio-Setup-$V.exe" | cut -d' ' -f1)
+          LOG=$(git -C src log -1 --format='%s')
+          printf 'AI Video Production Studio %s (Windows x64)\n\nKaynak commit: %s\nSon değişiklik: %s\nSetup SHA256: %s\nOtomatik yayın: tip kontrolü + birim testleri geçti; E2E ve Windows testi yapılmadı. Setup imzasızdır.\n' \
+            "$V" "$S" "$LOG" "$SHA256" > notes.md
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$V" --notes-file notes.md --latest \
+            "$D/AI-Video-Production-Studio-Setup-$V.exe" \
+            "$D/AI-Video-Production-Studio-Setup-$V.exe.blockmap" \
+            "$D/latest.yml"
