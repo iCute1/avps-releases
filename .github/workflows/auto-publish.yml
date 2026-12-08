@@ -60,7 +60,10 @@ jobs:
           node-version: 22
       - name: Bağımlılıklar
         working-directory: src
-        run: npm ci --no-audit --no-fund
+        run: |
+          # Kare onarımı testi gerçek video üretmek için sistem FFmpeg'ini kullanır
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          npm ci --no-audit --no-fund
       - name: Tip kontrolü ve birim testleri (geçmezse yayın yok)
         working-directory: src
         run: |
